@@ -528,6 +528,7 @@ label {
 			<dt>Shift + A / D</dt><dd>Previous / next highlighted image</dd>
 			<dt>1 2 3</dt><dd>Static obstacle, water, sky</dd>
 			<dt>E</dt><dd>Paint ignore</dd>
+			<dt>U</dt><dd>Paint unknown</dd>
 			<dt>N</dt><dd>New instance of the chosen class</dd>
 			<dt>B / G / X</dt><dd>Brush / fill / SAM</dd>
 			<dt>SAM drag</dt><dd>Box one object to get masks of all similar ones</dd>
@@ -1956,7 +1957,7 @@ async function loadClasses(split) {
 	}
 
 	const previous = settings.highlight;
-	select.replaceChildren(new Option("Highlight: none", ""));
+	select.replaceChildren(new Option("Highlight: none", ""), new Option("Ignore", "0"));
 
 	for (const cat of categories) {
 		select.append(new Option(cat.name, `${cat.id}`));
@@ -2019,6 +2020,12 @@ document.addEventListener("keydown", (e) => {
 		}
 	} else if (key === "e" && state.ids) {
 		setActive(0);
+	} else if (key === "u" && state.ids) {
+		const unknown = state.categories.find((c) => c.supercategory === "unknown");
+
+		if (unknown) {
+			setActive(unknown.id);
+		}
 	} else if (key === "n") {
 		createInstance(false);
 	} else if (key === "b") {

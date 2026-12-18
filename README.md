@@ -129,6 +129,15 @@ Every save, including the one from "Save when switching image", adds the image t
 
 Editor settings (view, opacity, tool, brush size, SAM confidence, new object class, the checkboxes, highlight, split and the last opened image per split) are stored in the browser, so each browser keeps its own.
 
+## Ignore and Unknown
+
+There are two kinds of unlabelled pixels:
+
+- **Ignore** (black, id 0, `E`) is genuine void that no class should claim, such as text overlays, logos and letterbox bars.
+- **Unknown** (grey, id 2, `U`) marks areas that are not scored and may be predicted as anything, such as the ego vessel or regions too hard to label.
+
+Both are 255 in the semantic masks. The editor adds the Unknown category to every split's `panoptic_annotations.json` on startup. "Highlight" can select Ignore or Unknown to step through (`Shift + A / D`) the images that contain them.
+
 ## Renaming and deleting images
 
 "Rename" (`F2`) renames the current image together with its panoptic and semantic masks, and updates `panoptic_annotations.json` and `image_list.txt`. Only the name changes; the extension stays the same.

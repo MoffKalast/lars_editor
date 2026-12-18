@@ -33,9 +33,11 @@ LARS_CATEGORIES = [
 	{"id": 16, "name": "Animal", "supercategory": "obstacle", "isthing": 1, "color": [255, 39, 43]},
 	{"id": 17, "name": "Float", "supercategory": "obstacle", "isthing": 1, "color": [255, 39, 43]},
 	{"id": 19, "name": "Other", "supercategory": "obstacle", "isthing": 1, "color": [255, 39, 43]},
+	{"id": 2, "name": "Unknown", "supercategory": "unknown", "isthing": 0, "color": [128, 128, 128]},
 ]
 
-SEMANTIC_VALUES = {"obstacle": 0, "water": 1, "sky": 2}
+UNKNOWN = LARS_CATEGORIES[-1]
+SEMANTIC_VALUES = {"obstacle": 0, "water": 1, "sky": 2, "unknown": 255}
 IGNORE_SEMANTIC = 255
 TRASH = "_deleted"
 
@@ -109,7 +111,15 @@ def write_png(path, array, mode):
 def load_annotations(sdir):
 	if sdir not in ANNOTATIONS:
 		path = sdir / "panoptic_annotations.json"
-		ANNOTATIONS[sdir] = json.loads(path.read_bytes()) if path.exists() else {"info": {}, "images": [], "annotations": [], "categories": LARS_CATEGORIES, "licenses": []}
+		ANNOTATIONS[sdir] = json.loads(path.read_bytes()) if path.exists() else {"info": {}, "images": [], "annotations": [], "categories": list(LARS_CATEGORIES), "licenses": []}
+		categories = ANNOTATIONS[sdir]["categories"]
+		taken = next((c for c in categories if c["id"] == UNKNOWN["id"]), None)
+
+		if taken is None:
+			categories.append(dict(UNKNOWN))
+			DIRTY.add(sdir)
+		elif taken["name"] != UNKNOWN["name"]:
+			raise SystemExit(f"{path}: category id {UNKNOWN['id']} is used by {taken['name']}, cannot add {UNKNOWN['name']}")
 
 	return ANNOTATIONS[sdir]
 
@@ -206,7 +216,17 @@ def class_key(category_id, iscrowd):
 def image_classes(sdir):
 	data = load_annotations(sdir)
 	cat_ids = {c["id"] for c in data["categories"]}
-	known = {ann["file_name"]: sorted({class_key(s["category_id"], s.get("iscrowd", 0)) for s in ann["segments_info"]}) for ann in data["annotations"]}
+	sizes = {img["id"]: img["width"] * img["height"] for img in data["images"]}
+	known = {}
+
+	for ann in data["annotations"]:
+		keys = {class_key(s["category_id"], s.get("iscrowd", 0)) for s in ann["segments_info"]}
+
+		if sum(s["area"] for s in ann["segments_info"]) < sizes.get(ann["image_id"], 0):
+			keys.add("0")
+
+		known[ann["file_name"]] = sorted(keys)
+
 	result = {}
 
 	for name in list_images(sdir):
@@ -215,7 +235,7 @@ def image_classes(sdir):
 		if mask_name(name) in known:
 			result[name] = known[mask_name(name)]
 		elif path.exists():
-			result[name] = sorted({class_key(c if c in cat_ids else 19, 0) for c in mask_classes(path) if c != 0})
+			result[name] = sorted({class_key(c if c in cat_ids or c == 0 else 19, 0) for c in mask_classes(path)})
 		else:
 			result[name] = []
 
