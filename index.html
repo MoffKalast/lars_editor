@@ -568,6 +568,7 @@ const state = {
 	undo: [],
 	redo: [],
 	dirty: false,
+	version: 0,
 	scale: 1,
 	tx: 0,
 	ty: 0,
@@ -817,7 +818,7 @@ function setActive(id) {
 
 function setDirty(dirty) {
 	state.dirty = dirty;
-	$("state").textContent = dirty ? "Unsaved changes" : state.ids ? "Saved" : "";
+	$("state").textContent = pending.has(state.images[state.index]?.name) ? "Saving…" : dirty ? "Unsaved changes" : state.ids ? "Saved" : "";
 	$("state").classList.toggle("dirty", dirty);
 	$("save").classList.toggle("dirty", dirty);
 	$("save").disabled = !state.ids;
@@ -847,6 +848,7 @@ function restore(from, to) {
 	to.push({ids: state.ids, active: state.active});
 	state.ids = entry.ids;
 	state.active = entry.active;
+	state.version++;
 	computeAreas();
 	renderAll();
 	refreshPanel();
@@ -957,6 +959,7 @@ function floodFill(x, y) {
 }
 
 function finishEdit() {
+	state.version++;
 	computeAreas();
 	renderAll();
 	refreshPanel();
@@ -1633,42 +1636,94 @@ function setOpacity(value) {
 	$("opacityValue").textContent = `${Math.round(value * 100)}%`;
 }
 
-async function fetchJson(url) {
-	const res = await fetch(url);
-	const body = await res.json();
+async function fetchOk(url, signal) {
+	const res = await fetch(url, {signal});
 
 	if (!res.ok) {
-		throw new Error(body.error);
+		throw new Error((await res.json()).error);
 	}
 
-	return body;
+	return res;
+}
+
+async function fetchJson(url, signal) {
+	return (await fetchOk(url, signal)).json();
 }
 
 function query(name) {
 	return `split=${encodeURIComponent(state.split)}&name=${encodeURIComponent(name)}`;
 }
 
-async function save() {
+const pending = new Map();
+let saveChain = Promise.resolve();
+let loadController = null;
+
+function save() {
 	if (!state.ids) {
-		return true;
+		return Promise.resolve(true);
 	}
 
+	const split = state.split;
 	const name = state.images[state.index].name;
+	const version = state.version;
+
+	if (pending.get(name)?.version === version) {
+		return pending.get(name);
+	}
+
+	const classes = [...new Set([...state.areas.keys()].filter((id) => id !== 0).map((id) => classKey(state.segMap.get(id))))];
 	const meta = new TextEncoder().encode(JSON.stringify({width: state.width, height: state.height, segments: [...state.segMap.values()]}));
 	const header = new Uint32Array([meta.length]);
-	const res = await fetch(`/api/save?${query(name)}`, {method: "POST", body: new Blob([header, meta, state.ids])});
+	const body = new Blob([header, meta, state.ids]);
+	const url = `/api/save?${query(name)}`;
+	const request = saveChain.then(() => sendSave(url, name, body)).then((ok) => finishSave(request, split, name, version, classes, ok));
+	request.version = version;
+	saveChain = request;
+	pending.set(name, request);
+	setDirty(state.dirty);
+	return request;
+}
 
-	if (!res.ok) {
-		alert(`Saving failed: ${(await res.json()).error}`);
-		return false;
+async function sendSave(url, name, body) {
+	try {
+		const gzipped = await new Response(body.stream().pipeThrough(new CompressionStream("gzip"))).blob();
+		const res = await fetch(url, {method: "POST", body: gzipped, headers: {"Content-Encoding": "gzip"}});
+
+		if (res.ok) {
+			return true;
+		}
+
+		alert(`Saving ${name} failed: ${(await res.json()).error}`);
+	} catch (e) {
+		alert(`Saving ${name} failed: ${e.message}`);
 	}
 
-	state.images[state.index].labeled = true;
-	state.images[state.index].saved = true;
-	state.classes[name] = [...new Set([...state.areas.keys()].filter((id) => id !== 0).map((id) => classKey(state.segMap.get(id))))];
-	renderList();
-	setDirty(false);
-	return true;
+	return false;
+}
+
+function finishSave(request, split, name, version, classes, ok) {
+	if (pending.get(name) === request) {
+		pending.delete(name);
+	}
+
+	if (split !== state.split) {
+		return ok;
+	}
+
+	const img = state.images.find((img) => img.name === name);
+
+	if (ok && img) {
+		img.labeled = true;
+		img.saved = true;
+		state.classes[name] = classes;
+		renderList();
+	}
+
+	if (state.images[state.index]?.name === name) {
+		setDirty(ok && state.version === version ? false : state.dirty);
+	}
+
+	return ok;
 }
 
 async function renameImage() {
@@ -1677,6 +1732,7 @@ async function renameImage() {
 	}
 
 	const name = state.images[state.index].name;
+	await pending.get(name);
 	const dot = name.lastIndexOf(".");
 	const to = prompt("New name (without extension):", name.slice(0, dot))?.trim();
 
@@ -1714,6 +1770,7 @@ async function deleteImage() {
 		return;
 	}
 
+	await pending.get(name);
 	const res = await fetch(`/api/delete?${query(name)}`, {method: "POST"});
 
 	if (!res.ok) {
@@ -1731,7 +1788,8 @@ async function confirmLeave() {
 	}
 
 	if ($("autosave").checked) {
-		return save();
+		save();
+		return true;
 	}
 
 	return confirm("This image has unsaved changes. Discard them?");
@@ -1742,11 +1800,28 @@ async function openImage(index) {
 		return;
 	}
 
+	loadController?.abort();
+	const controller = new AbortController();
+	loadController = controller;
+	const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
 	const name = state.images[index].name;
-	const img = new Image();
-	img.src = `/api/image?${query(name)}`;
+	let meta, buffer, img;
 
-	const [meta, buffer] = await Promise.all([fetchJson(`/api/meta?${query(name)}`), fetch(`/api/ids?${query(name)}`).then((r) => r.arrayBuffer()), img.decode()]);
+	try {
+		await pending.get(name);
+		[meta, buffer, img] = await Promise.all([fetchJson(`/api/meta?${query(name)}`, signal), fetchOk(`/api/ids?${query(name)}`, signal).then((r) => r.arrayBuffer()), fetchOk(`/api/image?${query(name)}`, signal).then((r) => r.blob()).then(createImageBitmap)]);
+	} catch (e) {
+		if (!controller.signal.aborted) {
+			alert(`Loading ${name} failed: ${e.name === "TimeoutError" ? "no response after 30 s" : e.message}`);
+		}
+
+		return;
+	}
+
+	if (controller !== loadController) {
+		return;
+	}
+
 	const sameSize = meta.width === state.width && meta.height === state.height;
 
 	state.index = index;
@@ -1986,7 +2061,7 @@ document.addEventListener("keyup", (e) => {
 });
 
 window.addEventListener("beforeunload", (e) => {
-	if (state.dirty) {
+	if (state.dirty || pending.size) {
 		e.preventDefault();
 	}
 });

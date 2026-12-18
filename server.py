@@ -1,9 +1,15 @@
 import argparse
+import gzip
+import io
 import json
 import mimetypes
 import os
 import re
+import signal
 import struct
+import sys
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -36,6 +42,9 @@ TRASH = "_deleted"
 ROOT = None
 SAM_URL = None
 CLASS_CACHE = {}
+ANNOTATIONS = {}
+DIRTY = set()
+LOCK = threading.Lock()
 
 
 def find_splits(root):
@@ -85,24 +94,49 @@ def image_files(sdir, name):
 	return [sdir / "images" / name, sdir / "panoptic_masks" / mask_name(name), sdir / "semantic_masks" / mask_name(name)]
 
 
+def write_atomic(path, data):
+	tmp = path.with_name(path.name + ".tmp")
+	tmp.write_bytes(data)
+	os.replace(tmp, path)
+
+
+def write_png(path, array, mode):
+	buffer = io.BytesIO()
+	Image.fromarray(array, mode).save(buffer, "PNG", compress_level=1)
+	write_atomic(path, buffer.getvalue())
+
+
 def load_annotations(sdir):
-	path = sdir / "panoptic_annotations.json"
+	if sdir not in ANNOTATIONS:
+		path = sdir / "panoptic_annotations.json"
+		ANNOTATIONS[sdir] = json.loads(path.read_bytes()) if path.exists() else {"info": {}, "images": [], "annotations": [], "categories": LARS_CATEGORIES, "licenses": []}
 
-	if path.exists():
-		with open(path) as f:
-			return json.load(f)
-
-	return {"info": {}, "images": [], "annotations": [], "categories": LARS_CATEGORIES, "licenses": []}
+	return ANNOTATIONS[sdir]
 
 
 def save_annotations(sdir, data):
-	path = sdir / "panoptic_annotations.json"
-	tmp = path.with_suffix(".json.tmp")
+	ANNOTATIONS[sdir] = data
+	DIRTY.add(sdir)
 
-	with open(tmp, "w") as f:
-		json.dump(data, f)
 
-	os.replace(tmp, path)
+def flush_annotations():
+	for sdir in sorted(DIRTY):
+		start = time.perf_counter()
+		sdir.mkdir(parents=True, exist_ok=True)
+		write_atomic(sdir / "panoptic_annotations.json", json.dumps(ANNOTATIONS[sdir]).encode())
+		DIRTY.discard(sdir)
+		print(f"{sdir.relative_to(ROOT)}/panoptic_annotations.json written in {time.perf_counter() - start:.2f} s")
+
+
+def flush_loop(interval):
+	while True:
+		time.sleep(interval)
+
+		with LOCK:
+			try:
+				flush_annotations()
+			except OSError as e:
+				print(f"writing annotations failed, will retry: {e}")
 
 
 def find_annotation(data, name):
@@ -189,8 +223,16 @@ def image_classes(sdir):
 
 
 def derive(ids, segment_map, categories):
+	height, width = ids.shape
 	unique, inverse = np.unique(ids, return_inverse=True)
 	inverse = inverse.reshape(ids.shape)
+	areas = np.bincount(inverse.ravel(), minlength=len(unique))
+	rows = np.zeros((len(unique), height), dtype=bool)
+	cols = np.zeros((len(unique), width), dtype=bool)
+	rows[inverse, np.arange(height)[:, None]] = True
+	cols[inverse, np.arange(width)] = True
+	y0, y1 = rows.argmax(1), height - rows[:, ::-1].argmax(1)
+	x0, x1 = cols.argmax(1), width - cols[:, ::-1].argmax(1)
 	semantic_lut = np.full(len(unique), IGNORE_SEMANTIC, dtype=np.uint8)
 	segments_info = []
 
@@ -202,10 +244,8 @@ def derive(ids, segment_map, categories):
 		category = categories[segment["category_id"]]
 		semantic_lut[index] = SEMANTIC_VALUES[category["supercategory"]]
 
-		ys, xs = np.nonzero(inverse == index)
-		x0, y0 = int(xs.min()), int(ys.min())
-		bbox = [x0, y0, int(xs.max()) - x0 + 1, int(ys.max()) - y0 + 1]
-		segments_info.append({"id": sid, "category_id": segment["category_id"], "area": int(len(xs)), "bbox": bbox, "iscrowd": int(segment["iscrowd"])})
+		bbox = [int(x0[index]), int(y0[index]), int(x1[index] - x0[index]), int(y1[index] - y0[index])]
+		segments_info.append({"id": sid, "category_id": segment["category_id"], "area": int(areas[index]), "bbox": bbox, "iscrowd": int(segment["iscrowd"])})
 
 	return semantic_lut[inverse], segments_info
 
@@ -229,8 +269,8 @@ def save_image(sdir, name, ids, segment_map):
 	rgb = np.stack([ids & 255, (ids >> 8) & 255, (ids >> 16) & 255], axis=-1).astype(np.uint8)
 	(sdir / "panoptic_masks").mkdir(exist_ok=True)
 	(sdir / "semantic_masks").mkdir(exist_ok=True)
-	Image.fromarray(rgb, "RGB").save(sdir / "panoptic_masks" / mask_name(name))
-	Image.fromarray(semantic, "L").save(sdir / "semantic_masks" / mask_name(name))
+	write_png(sdir / "panoptic_masks" / mask_name(name), rgb, "RGB")
+	write_png(sdir / "semantic_masks" / mask_name(name), semantic, "L")
 
 	ann = find_annotation(data, name)
 
@@ -245,8 +285,7 @@ def save_image(sdir, name, ids, segment_map):
 	stems = list_path.read_text().split() if list_path.exists() else []
 
 	if Path(name).stem not in stems:
-		with open(list_path, "a") as f:
-			f.write(Path(name).stem + "\n")
+		write_atomic(list_path, "".join(stem + "\n" for stem in stems + [Path(name).stem]).encode())
 
 
 def read_saved(sdir):
@@ -260,11 +299,11 @@ def set_saved(sdir, name, saved):
 	if saved:
 		stems.add(Path(name).stem)
 
-	(sdir / "saved_images.txt").write_text("".join(stem + "\n" for stem in sorted(stems, key=natural_key)))
+	write_atomic(sdir / "saved_images.txt", "".join(stem + "\n" for stem in sorted(stems, key=natural_key)).encode())
 
 
 def write_image_list(sdir):
-	(sdir / "image_list.txt").write_text("".join(Path(name).stem + "\n" for name in list_images(sdir)))
+	write_atomic(sdir / "image_list.txt", "".join(Path(name).stem + "\n" for name in list_images(sdir)).encode())
 
 
 def rename_image(sdir, name, stem):
@@ -349,7 +388,7 @@ def sync_split(sdir):
 		semantic, segments_info = derive(ids, segment_map, categories)
 
 		if not semantic_path.exists():
-			Image.fromarray(semantic, "L").save(semantic_path)
+			write_png(semantic_path, semantic, "L")
 			print(f"{sdir.name}/{name}: semantic mask written")
 
 		if not has_entry:
@@ -362,20 +401,33 @@ def sync_split(sdir):
 
 
 class Handler(BaseHTTPRequestHandler):
+	timeout = 60
+
 	def log_message(self, format, *args):
 		pass
 
-	def send(self, status, body, content_type="application/json", headers=None):
+	def handle(self):
+		try:
+			super().handle()
+		except (BrokenPipeError, ConnectionResetError, TimeoutError):
+			pass
+
+	def send(self, status, body, content_type="application/json"):
 		if isinstance(body, (dict, list)):
 			body = json.dumps(body).encode()
+
+		gzipped = len(body) > 4096 and not content_type.startswith("image/") and "gzip" in self.headers.get("Accept-Encoding", "")
+
+		if gzipped:
+			body = gzip.compress(body, 6)
 
 		self.send_response(status)
 		self.send_header("Content-Type", content_type)
 		self.send_header("Content-Length", str(len(body)))
 		self.send_header("Cache-Control", "no-store")
 
-		for key, value in (headers or {}).items():
-			self.send_header(key, value)
+		if gzipped:
+			self.send_header("Content-Encoding", "gzip")
 
 		self.end_headers()
 		self.wfile.write(body)
@@ -385,76 +437,90 @@ class Handler(BaseHTTPRequestHandler):
 		return {key: values[0] for key, values in query.items()}
 
 	def do_GET(self):
-		route = urlparse(self.path).path
-		p = self.params()
+		with LOCK:
+			response = self.get(urlparse(self.path).path, self.params())
 
-		try:
-			if route == "/":
-				self.send(200, (Path(__file__).parent / "index.html").read_bytes(), "text/html; charset=utf-8")
-			elif route == "/api/splits":
-				self.send(200, {"root": str(ROOT), "splits": find_splits(ROOT)})
-			elif route == "/api/images":
-				sdir = split_dir(p["split"])
-				masks = sdir / "panoptic_masks"
-				done = {f.name for f in masks.iterdir()} if masks.is_dir() else set()
-				saved = read_saved(sdir)
-				self.send(200, [{"name": n, "labeled": mask_name(n) in done, "saved": Path(n).stem in saved} for n in list_images(sdir)])
-			elif route == "/api/classes":
-				self.send(200, image_classes(split_dir(p["split"])))
-			elif route == "/api/image":
-				path = image_path(split_dir(p["split"]), p["name"])
-				self.send(200, path.read_bytes(), mimetypes.guess_type(path.name)[0] or "application/octet-stream")
-			elif route == "/api/meta":
-				meta, _ = load_meta(split_dir(p["split"]), p["name"])
-				self.send(200, meta)
-			elif route == "/api/ids":
-				sdir = split_dir(p["split"])
-				image_path(sdir, p["name"])
-				ids = read_ids(sdir, p["name"])
-				self.send(200, ids.astype("<u4").tobytes(), "application/octet-stream")
-			else:
-				self.send(404, {"error": "not found"})
-		except (ValueError, KeyError) as e:
-			self.send(400, {"error": str(e)})
-
-	def sam(self, p):
-		path = image_path(split_dir(p["split"]), p["name"])
-		query = urlparse(self.path).query
-
-		try:
-			with urlopen(Request(f"{SAM_URL}/segment?{query}", data=path.read_bytes()), timeout=120) as response:
-				self.send(200, response.read(), "application/octet-stream")
-		except HTTPError as e:
-			self.send(e.code, e.read())
-		except URLError as e:
-			self.send(502, {"error": f"cannot reach SAM server at {SAM_URL}: {e.reason}"})
+		self.send(*response)
 
 	def do_POST(self):
 		route = urlparse(self.path).path
 		p = self.params()
+		body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
 
+		if self.headers.get("Content-Encoding") == "gzip":
+			body = gzip.decompress(body)
+
+		if route == "/api/sam":
+			response = self.sam(p)
+		else:
+			with LOCK:
+				response = self.post(route, p, body)
+
+		self.send(*response)
+
+	def get(self, route, p):
 		try:
-			if route == "/api/sam":
-				self.sam(p)
-				return
+			if route == "/":
+				return 200, (Path(__file__).parent / "index.html").read_bytes(), "text/html; charset=utf-8"
 
+			if route == "/api/splits":
+				return 200, {"root": str(ROOT), "splits": find_splits(ROOT)}
+
+			if route == "/api/images":
+				sdir = split_dir(p["split"])
+				masks = sdir / "panoptic_masks"
+				done = {f.name for f in masks.iterdir()} if masks.is_dir() else set()
+				saved = read_saved(sdir)
+				return 200, [{"name": n, "labeled": mask_name(n) in done, "saved": Path(n).stem in saved} for n in list_images(sdir)]
+
+			if route == "/api/classes":
+				return 200, image_classes(split_dir(p["split"]))
+
+			if route == "/api/image":
+				path = image_path(split_dir(p["split"]), p["name"])
+				return 200, path.read_bytes(), mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+
+			if route == "/api/meta":
+				meta, _ = load_meta(split_dir(p["split"]), p["name"])
+				return 200, meta
+
+			if route == "/api/ids":
+				sdir = split_dir(p["split"])
+				image_path(sdir, p["name"])
+				return 200, read_ids(sdir, p["name"]).astype("<u4").tobytes(), "application/octet-stream"
+
+			return 404, {"error": "not found"}
+		except (ValueError, KeyError, OSError) as e:
+			return 400, {"error": str(e)}
+
+	def sam(self, p):
+		try:
+			path = image_path(split_dir(p["split"]), p["name"])
+
+			with urlopen(Request(f"{SAM_URL}/segment?{urlparse(self.path).query}", data=path.read_bytes()), timeout=120) as response:
+				return 200, response.read(), "application/octet-stream"
+		except HTTPError as e:
+			return e.code, e.read()
+		except URLError as e:
+			return 502, {"error": f"cannot reach SAM server at {SAM_URL}: {e.reason}"}
+		except (ValueError, KeyError) as e:
+			return 400, {"error": str(e)}
+
+	def post(self, route, p, body):
+		try:
 			if route == "/api/rename":
 				rename_image(split_dir(p["split"]), p["name"], p["to"])
-				self.send(200, {"ok": True})
-				return
+				return 200, {"ok": True}
 
 			if route == "/api/delete":
 				delete_image(split_dir(p["split"]), p["name"])
-				self.send(200, {"ok": True})
-				return
+				return 200, {"ok": True}
 
 			if route != "/api/save":
-				self.send(404, {"error": "not found"})
-				return
+				return 404, {"error": "not found"}
 
 			sdir = split_dir(p["split"])
 			image_path(sdir, p["name"])
-			body = self.rfile.read(int(self.headers["Content-Length"]))
 			meta_length = struct.unpack("<I", body[:4])[0]
 			meta = json.loads(body[4:4 + meta_length])
 			ids = np.frombuffer(body[4 + meta_length:], dtype="<u4").reshape(meta["height"], meta["width"])
@@ -467,9 +533,9 @@ class Handler(BaseHTTPRequestHandler):
 
 			save_image(sdir, p["name"], ids, segment_map)
 			set_saved(sdir, p["name"], True)
-			self.send(200, {"ok": True})
+			return 200, {"ok": True}
 		except (ValueError, KeyError, OSError) as e:
-			self.send(400, {"error": str(e)})
+			return 400, {"error": str(e)}
 
 
 def default_root():
@@ -487,6 +553,7 @@ def main():
 	parser.add_argument("root", nargs="?")
 	parser.add_argument("--port", type=int, default=8000)
 	parser.add_argument("--sam", default="http://127.0.0.1:8001")
+	parser.add_argument("--flush", type=float, default=15, help="seconds between writes of panoptic_annotations.json")
 	args = parser.parse_args()
 
 	ROOT = Path(args.root or default_root()).resolve()
@@ -498,8 +565,22 @@ def main():
 	for split in find_splits(ROOT):
 		sync_split(ROOT / split)
 
+	flush_annotations()
+
+	for sig in (signal.SIGTERM, signal.SIGHUP):
+		signal.signal(sig, lambda *args: sys.exit(0))
+
+	threading.Thread(target=flush_loop, args=(args.flush,), daemon=True).start()
+	httpd = ThreadingHTTPServer(("0.0.0.0", args.port), Handler)
 	print(f"http://localhost:{args.port}")
-	ThreadingHTTPServer(("0.0.0.0", args.port), Handler).serve_forever()
+
+	try:
+		httpd.serve_forever()
+	except KeyboardInterrupt:
+		pass
+	finally:
+		with LOCK:
+			flush_annotations()
 
 
 if __name__ == "__main__":

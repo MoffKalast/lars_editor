@@ -115,6 +115,7 @@ Both scripts run without arguments; these options override the defaults.
 | `server.py` | dataset folder (positional) | first `LaRS_*` folder next to `server.py` |
 | `server.py` | `--port` | `8000` |
 | `server.py` | `--sam` | `http://127.0.0.1:8001` |
+| `server.py` | `--flush` (seconds between writes of `panoptic_annotations.json`) | `15` |
 | `sam_server.py` | `--checkpoint` | `sam3.pt` |
 | `sam_server.py` | `--port` | `8001` |
 
